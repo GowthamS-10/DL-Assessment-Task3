@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
+import hashlib
 import json
 import random
 import re
 from pathlib import Path
+from urllib.request import urlretrieve
 
 import numpy as np
-from gensim import downloader as gensim_api
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
@@ -21,6 +23,9 @@ from sklearn.pipeline import Pipeline
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "data" / "ticket_dataset.csv"
 LABELS = ["account", "billing", "technical"]
+GLOVE_NAME = "glove-wiki-gigaword-50"
+GLOVE_URL = f"https://github.com/RaRe-Technologies/gensim-data/releases/download/{GLOVE_NAME}/{GLOVE_NAME}.gz"
+GLOVE_MD5 = "c289bc5d7f2f02c6dc9f2f9b67641813"
 
 
 def clean_text(text: str) -> str:
@@ -120,11 +125,62 @@ def report_metrics(name: str, truth: np.ndarray, predicted: np.ndarray) -> dict[
     return {"accuracy": accuracy, "macro_f1": macro_f1, "confusion_matrix": matrix.tolist()}
 
 
-def mean_embedding(text: str, vectors) -> np.ndarray:
-    words = [word for word in clean_text(text).split() if word in vectors]
-    if not words:
-        return np.zeros(vectors.vector_size, dtype=np.float32)
-    return np.mean([vectors[word] for word in words], axis=0).astype(np.float32)
+def _md5(path: Path) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_glove_vectors() -> tuple[dict[str, int], np.ndarray]:
+    """Download/cache and parse the official GloVe 50d archive without Gensim."""
+    archive = Path.home() / ".cache" / "dl-assessment-task3" / f"{GLOVE_NAME}.gz"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if not archive.exists() or _md5(archive) != GLOVE_MD5:
+        temporary = archive.with_name(archive.name + ".download")
+        print("Downloading the 66 MB GloVe archive (no wheel build is needed).")
+        urlretrieve(GLOVE_URL, temporary)
+        if _md5(temporary) != GLOVE_MD5:
+            temporary.unlink(missing_ok=True)
+            raise ValueError("GloVe archive checksum mismatch; please rerun the download")
+        temporary.replace(archive)
+
+    with gzip.open(archive, "rt", encoding="utf-8") as handle:
+        expected_rows, dimensions = map(int, handle.readline().split())
+        words = []
+        vectors = np.empty((expected_rows, dimensions), dtype=np.float32)
+        for row_index, line in enumerate(handle):
+            parts = line.rstrip().split()
+            if len(parts) != dimensions + 1:
+                raise ValueError(f"Malformed GloVe row {row_index + 2}")
+            words.append(parts[0])
+            vectors[row_index] = np.asarray(parts[1:], dtype=np.float32)
+    if len(words) != expected_rows:
+        raise ValueError(f"Expected {expected_rows} GloVe rows, found {len(words)}")
+    return {word: index for index, word in enumerate(words)}, vectors
+
+
+def most_similar(positive: list[str], negative: list[str], vocab: dict[str, int], vectors: np.ndarray, topn: int = 5):
+    query = np.sum([vectors[vocab[word]] for word in positive], axis=0)
+    if negative:
+        query -= np.sum([vectors[vocab[word]] for word in negative], axis=0)
+    denominator = max(float(np.linalg.norm(query)), 1e-12)
+    scores = vectors @ query / (np.maximum(np.linalg.norm(vectors, axis=1), 1e-12) * denominator)
+    excluded = set(positive + negative)
+    for word in excluded:
+        scores[vocab[word]] = -np.inf
+    best = np.argpartition(scores, -topn)[-topn:]
+    best = best[np.argsort(scores[best])[::-1]]
+    inverse_vocab = {index: word for word, index in vocab.items()}
+    return [(inverse_vocab[index], float(scores[index])) for index in best]
+
+
+def mean_embedding(text: str, vocab: dict[str, int], vectors: np.ndarray) -> np.ndarray:
+    indices = [vocab[word] for word in clean_text(text).split() if word in vocab]
+    if not indices:
+        return np.zeros(vectors.shape[1], dtype=np.float32)
+    return vectors[indices].mean(axis=0)
 
 
 def main() -> None:
@@ -164,16 +220,16 @@ def main() -> None:
         top_indices = np.argsort(coefficients)[-10:][::-1]
         print(f"  {class_name}: {', '.join(feature_names[top_indices])}")
 
-    print("Loading GloVe vectors: glove-wiki-gigaword-50 (first run downloads the model).")
-    glove = gensim_api.load("glove-wiki-gigaword-50")
+    print("Loading GloVe vectors: glove-wiki-gigaword-50.")
+    vocab, glove_vectors = load_glove_vectors()
     for word in ("king", "computer"):
-        nearest = glove.most_similar(word, topn=5)
+        nearest = most_similar([word], [], vocab, glove_vectors, topn=5)
         print(f"5 nearest to {word}: {', '.join(term for term, _ in nearest)}")
-    analogy = glove.most_similar(positive=["king", "woman"], negative=["man"], topn=1)[0][0]
+    analogy = most_similar(["king", "woman"], ["man"], vocab, glove_vectors, topn=1)[0][0]
     print(f"king - man + woman -> {analogy}")
 
-    train_vectors = np.vstack([mean_embedding(text, glove) for text in train_texts])
-    test_vectors = np.vstack([mean_embedding(text, glove) for text in test_texts])
+    train_vectors = np.vstack([mean_embedding(text, vocab, glove_vectors) for text in train_texts])
+    test_vectors = np.vstack([mean_embedding(text, vocab, glove_vectors) for text in test_texts])
     embedding_classifier = LogisticRegression(max_iter=2000, random_state=42)
     embedding_classifier.fit(train_vectors, y_train)
     embedding_predictions = embedding_classifier.predict(test_vectors)
