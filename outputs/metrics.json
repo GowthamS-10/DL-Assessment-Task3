@@ -1,0 +1,50 @@
+{
+  "dataset_rows": 540,
+  "labels": [
+    "account",
+    "billing",
+    "technical"
+  ],
+  "tfidf": {
+    "accuracy": 1.0,
+    "macro_f1": 1.0,
+    "confusion_matrix": [
+      [
+        36,
+        0,
+        0
+      ],
+      [
+        0,
+        36,
+        0
+      ],
+      [
+        0,
+        0,
+        36
+      ]
+    ]
+  },
+  "glove_mean_vectors": {
+    "accuracy": 1.0,
+    "macro_f1": 1.0,
+    "confusion_matrix": [
+      [
+        36,
+        0,
+        0
+      ],
+      [
+        0,
+        36,
+        0
+      ],
+      [
+        0,
+        0,
+        36
+      ]
+    ]
+  }
+}
